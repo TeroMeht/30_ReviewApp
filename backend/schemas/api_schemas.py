@@ -69,10 +69,10 @@ class Trade(BaseModel):
     same iborderid count as one).
 
     ``realized_pnl`` is also opt-in and populated by /trades/{id}/day and
-    /trades/{id}/week. It is the net realised P/L computed from this
-    trade's linked executions: SUM(sell cash – buy cash) + SUM(ibCommission).
-    IB commission is stored as a negative number (it's a cost), so simple
-    addition gives net P/L. Returned as a string so the API stays
+    /trades/{id}/week. It is FIFO realised P/L: only the quantity closed
+    by this trade's executions counts (partial exits included, still-open
+    part excluded), plus SUM(ibCommission) of this trade's executions
+    (stored negative). See services/realized_pnl.py. Returned as a string so the API stays
     Decimal-safe; the frontend parses it. Will be None if the trade has
     no executions yet.
     """

@@ -3,12 +3,12 @@ Analytics endpoints — aggregate views over trades + executions.
 
 Decimal-safety: every P/L value is returned as a string at the API
 boundary (FastAPI/pydantic serialise ``Decimal`` to string) so the
-frontend doesn't lose precision through JS number parsing. Sums are
-computed in SQL using NUMERIC arithmetic on ``executions.quantity`` /
-``executions.tradeprice`` / ``executions.ibcommission``.
+frontend doesn't lose precision through JS number parsing. All P/L
+arithmetic is done with Decimal.
 
-P/L formula (mirrors /trades/{id}/day):
-    per-execution cash flow = -quantity * tradeprice + ibcommission
+P/L per trade is FIFO realised P/L (services/realized_pnl.py), the same
+numbers as the daily / weekly trade tables: partial exits count on the
+day they close, the still-open part is not counted.
 """
 
 from datetime import date, datetime, timedelta
@@ -18,6 +18,7 @@ from core.config import settings
 from fastapi import APIRouter, Depends
 
 from dependencies import get_db_conn
+from services.realized_pnl import compute_realized_pnl_by_trade
 
 from schemas.api_schemas import (
     DailyPnlExecsPoint,
@@ -54,39 +55,35 @@ async def get_daily_pnl_vs_execs(
     start_monday = this_monday - timedelta(weeks=weeks - 1)
 
     sql = f"""
-        WITH per_trade AS (
-            SELECT
-                (t.date AT TIME ZONE '{settings.TIMEZONE}')::date AS local_date,
-                t.tradeid,
-                COUNT(DISTINCT e.iborderid)::int           AS execs,
-                (
-                    COALESCE(SUM(-e.quantity * e.tradeprice), 0)
-                    + COALESCE(SUM(e.ibcommission), 0)
-                )::numeric                                  AS pnl
-            FROM trades t
-            JOIN executions e ON e.trade_fk = t.tradeid
-            WHERE (t.date AT TIME ZONE '{settings.TIMEZONE}')::date >= $1::date
-            GROUP BY local_date, t.tradeid
-        )
         SELECT
-            local_date,
-            SUM(execs)::int     AS exec_count,
-            SUM(pnl)::numeric   AS total_pnl,
-            COUNT(*)::int       AS trade_count
-        FROM per_trade
-        GROUP BY local_date
-        ORDER BY local_date ASC
+            (t.date AT TIME ZONE '{settings.TIMEZONE}')::date AS local_date,
+            t.tradeid,
+            COUNT(DISTINCT e.iborderid)::int           AS execs
+        FROM trades t
+        JOIN executions e ON e.trade_fk = t.tradeid
+        WHERE (t.date AT TIME ZONE '{settings.TIMEZONE}')::date >= $1::date
+        GROUP BY local_date, t.tradeid
     """
     rows = await db_conn.fetch(sql, start_monday)
+    pnl = await compute_realized_pnl_by_trade(db_conn, [r["tradeid"] for r in rows])
+
+    by_day: dict[date, dict] = {}
+    for r in rows:
+        agg = by_day.setdefault(
+            r["local_date"], {"execs": 0, "pnl": Decimal(0), "trades": 0}
+        )
+        agg["execs"] += int(r["execs"])
+        agg["pnl"] += pnl.get(r["tradeid"]) or Decimal(0)
+        agg["trades"] += 1
 
     points = [
         DailyPnlExecsPoint(
-            date=r["local_date"],
-            total_pnl=Decimal(r["total_pnl"]),
-            exec_count=r["exec_count"],
-            trade_count=r["trade_count"],
+            date=d,
+            total_pnl=agg["pnl"],
+            exec_count=agg["execs"],
+            trade_count=agg["trades"],
         )
-        for r in rows
+        for d, agg in sorted(by_day.items())
     ]
 
     logger.info(
@@ -114,33 +111,20 @@ async def get_weekly_execs(
     ]
 
     sql = f"""
-        WITH per_trade AS (
-            SELECT
-                (date_trunc(
-                    'week',
-                    ((t.date AT TIME ZONE '{settings.TIMEZONE}')::date)::timestamp
-                ))::date                          AS week_start,
-                t.tradeid                          AS tradeid,
-                COUNT(DISTINCT e.iborderid)::int   AS execs,
-                (
-                    COALESCE(SUM(-e.quantity * e.tradeprice), 0)
-                    + COALESCE(SUM(e.ibcommission), 0)
-                )::numeric                          AS pnl
-            FROM trades t
-            JOIN executions e ON e.trade_fk = t.tradeid
-            WHERE (t.date AT TIME ZONE '{settings.TIMEZONE}')::date >= $1::date
-            GROUP BY week_start, t.tradeid
-        )
         SELECT
-            week_start,
-            SUM(execs)::int     AS exec_count,
-            COUNT(*)::int       AS trade_count,
-            SUM(pnl)::numeric   AS total_pnl
-        FROM per_trade
-        GROUP BY week_start
-        ORDER BY week_start ASC
+            (date_trunc(
+                'week',
+                ((t.date AT TIME ZONE '{settings.TIMEZONE}')::date)::timestamp
+            ))::date                          AS week_start,
+            t.tradeid                          AS tradeid,
+            COUNT(DISTINCT e.iborderid)::int   AS execs
+        FROM trades t
+        JOIN executions e ON e.trade_fk = t.tradeid
+        WHERE (t.date AT TIME ZONE '{settings.TIMEZONE}')::date >= $1::date
+        GROUP BY week_start, t.tradeid
     """
     rows = await db_conn.fetch(sql, start_monday)
+    pnl = await compute_realized_pnl_by_trade(db_conn, [r["tradeid"] for r in rows])
 
     bucket_by_start: dict[date, WeeklyExecsBucket] = {
         ws: WeeklyExecsBucket(
@@ -150,13 +134,12 @@ async def get_weekly_execs(
     }
     for r in rows:
         ws: date = r["week_start"]
-        if ws in bucket_by_start:
-            bucket_by_start[ws] = WeeklyExecsBucket(
-                week_start=ws,
-                exec_count=int(r["exec_count"]),
-                trade_count=int(r["trade_count"]),
-                total_pnl=Decimal(r["total_pnl"]),
-            )
+        b = bucket_by_start.get(ws)
+        if b is None:
+            continue
+        b.exec_count += int(r["execs"])
+        b.trade_count += 1
+        b.total_pnl += pnl.get(r["tradeid"]) or Decimal(0)
 
     logger.info(
         "weekly-execs computed | weeks=%d non-empty=%d",

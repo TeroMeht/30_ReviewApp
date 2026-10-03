@@ -160,6 +160,7 @@ export const SETUP_OPTIONS = [
   "Extreme reversal",
   "Opening range breakout",
   "Opening range breakdown",
+  "Swing trade",
   "Swing exit",
 ] as const;
 

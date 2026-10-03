@@ -43,6 +43,7 @@ from services.ib_bars import (
     get_last_error,
 )
 from services.chart_indicators import build_indicators
+from services.realized_pnl import compute_realized_pnl_by_trade
 
 
 import logging
@@ -53,6 +54,16 @@ router = APIRouter(
     prefix="/api/trades",
     tags=["Trades"],
 )
+
+
+async def _with_realized_pnl(db_conn, rows) -> list[Trade]:
+    """Build Trade rows and attach FIFO realised P/L (see services/realized_pnl.py).
+    Partial exits count: only the closed part's P/L is shown, on the day it closed."""
+    trades = [Trade(**dict(r)) for r in rows]
+    pnl = await compute_realized_pnl_by_trade(db_conn, [t.tradeid for t in trades])
+    for t in trades:
+        t.realized_pnl = pnl.get(t.tradeid)
+    return trades
 
 
 @router.post("", response_model=Trade)
@@ -555,11 +566,7 @@ async def get_trades_in_week(
                COUNT(DISTINCT e.iborderid)::int AS execution_count,
                COUNT(DISTINCT e.iborderid)
                  FILTER (WHERE e.iborderid IS NOT NULL AND oc.iborderid IS NULL)
-                 ::int AS uncategorized_count,
-               CASE WHEN COUNT(e.tradeid) = 0 THEN NULL
-                    ELSE COALESCE(SUM(-e.quantity * e.tradeprice), 0)
-                         + COALESCE(SUM(e.ibcommission), 0)
-               END AS realized_pnl
+                 ::int AS uncategorized_count
         FROM   trades t
         CROSS JOIN ref
         LEFT JOIN executions e ON e.trade_fk = t.tradeid
@@ -574,7 +581,7 @@ async def get_trades_in_week(
         tradeid,
         offset,
     )
-    return [Trade(**dict(r)) for r in rows]
+    return await _with_realized_pnl(db_conn, rows)
 
 
 @router.get("/{tradeid}/day", response_model=list[Trade])
@@ -596,11 +603,7 @@ async def get_trades_on_day(tradeid: int, db_conn=Depends(get_db_conn)):
                 COUNT(DISTINCT e.iborderid)::int AS execution_count,
                 COUNT(DISTINCT e.iborderid)
                   FILTER (WHERE e.iborderid IS NOT NULL AND oc.iborderid IS NULL)
-                  ::int AS uncategorized_count,
-                CASE WHEN COUNT(e.tradeid) = 0 THEN NULL
-                     ELSE COALESCE(SUM(-e.quantity * e.tradeprice), 0)
-                          + COALESCE(SUM(e.ibcommission), 0)
-                END AS realized_pnl
+                  ::int AS uncategorized_count
         FROM    trades t
         LEFT JOIN executions e ON e.trade_fk = t.tradeid
         LEFT JOIN order_categories oc ON oc.iborderid = e.iborderid
@@ -610,4 +613,4 @@ async def get_trades_on_day(tradeid: int, db_conn=Depends(get_db_conn)):
         """,
         tradeid,
     )
-    return [Trade(**dict(r)) for r in rows]
+    return await _with_realized_pnl(db_conn, rows)

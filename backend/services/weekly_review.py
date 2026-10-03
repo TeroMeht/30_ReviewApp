@@ -11,11 +11,8 @@ The trailing weeks exist so Claude can spot mistakes the trader makes over
 and over again, not just within the selected week. The number of trailing
 weeks is ``TRAILING_WEEKS``.
 
-P/L formula matches the analytics module exactly:
-    per-execution cash flow = -quantity * tradeprice + ibcommission
-    (quantity is signed: BUY +N, SELL -N; ibcommission stored negative).
-    Net per trade = SUM(-quantity*tradeprice) + SUM(ibcommission).
-This is raw cash flow; it equals realised P/L when the trade is flat.
+P/L per trade is FIFO realised P/L (services/realized_pnl.py): partial
+exits count on the day they close, the still-open part is not counted.
 """
 
 from __future__ import annotations
@@ -28,6 +25,7 @@ from decimal import Decimal
 import asyncpg
 
 from core.config import settings
+from services.realized_pnl import compute_realized_pnl_by_trade
 
 
 import logging
@@ -63,10 +61,6 @@ async def _fetch_trades_with_pnl(
             t.notes,
             COUNT(DISTINCT e.iborderid) AS exec_count,
             CASE WHEN COUNT(e.tradeid) = 0 THEN NULL
-                 ELSE COALESCE(SUM(-e.quantity * e.tradeprice), 0)
-                      + COALESCE(SUM(e.ibcommission), 0)
-            END AS realized_pnl,
-            CASE WHEN COUNT(e.tradeid) = 0 THEN NULL
                  ELSE EXTRACT(EPOCH FROM (MAX(e.datetime) - MIN(e.datetime)))::int
             END AS hold_sec
         FROM trades t
@@ -78,9 +72,11 @@ async def _fetch_trades_with_pnl(
         """,
         start, end,
     )
+    pnl = await compute_realized_pnl_by_trade(db_conn, [r["tradeid"] for r in rows])
     out: list[dict] = []
     for r in rows:
         d = dict(r)
+        d["realized_pnl"] = pnl.get(r["tradeid"])
         # JSON-friendly types
         d["day"] = d["day"].isoformat()
         if d["realized_pnl"] is not None:
@@ -162,7 +158,7 @@ def _build_user_prompt(
         "playbook": playbook,
         "field_notes": {
             "setup": "the setup label for the trade",
-            "realized_pnl": "net cash P/L in account currency; null = no executions linked",
+            "realized_pnl": "FIFO realised P/L (closed quantity only) incl. commissions, account currency; null = no executions linked",
             "hold_sec": "hold time in seconds",
             "exec_count": "distinct orders that made up the trade (high = lots of in/out)",
         },
