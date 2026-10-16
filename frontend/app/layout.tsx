@@ -15,7 +15,7 @@ export const metadata: Metadata = {
   title: "Horizon",
   description: "Tero trade platform",
   icons: { 
-    icon: '/icons/logo.svg'
+    icon: '/icons/app-icon.svg'
   }
 };
 
