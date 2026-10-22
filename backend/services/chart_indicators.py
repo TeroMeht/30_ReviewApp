@@ -30,11 +30,13 @@ VWAP_ANCHOR_MINUTE: int = 0
 VWAP_ANCHOR_TZ:     str = settings.TIMEZONE
 ATR_PERIOD:         int = 14
 SMA200_PERIOD:      int = 200
+EMA65_PERIOD:       int = 65    # 30-min chart, all bars incl. ext hours
 
 # Frontend-styling hints (frontend is free to ignore).
 EMA_COLOR:    str = "#2563eb"   # blue
 VWAP_COLOR:   str = "#dc2626"   # red
 SMA200_COLOR: str = "#dc2626"   # red (daily chart)
+EMA65_COLOR:  str = "#2563eb"   # amber (30-min chart)
 RELATR_COLOR: str = "#2563eb"   # blue (sub-pane 1)
 RVOL_COLOR:   str = "#a855f7"   # purple (sub-pane 2)
 SPEED_COLOR:  str = "#ea580c"   # orange (sub-pane 3)
@@ -175,6 +177,27 @@ def build_indicators(
                 points=[
                     IndicatorPoint(time=c.ts, value=_f(v))
                     for c, v in zip(candles, sma_vals)
+                ],
+            )
+        ]
+
+    # ─── 30-min chart: EMA65 on close over ALL bars ────────────────────
+    # Includes pre-market and after-hours (intraday bars are fetched
+    # with useRTH=False), so the line is continuous through extended
+    # hours. Runs over the whole 30-day slice, no reset.
+    if timeframe == "30min":
+        closes = pd.Series([c.close for c in candles])
+        ema65 = [_f(v) for v in ema_series(closes, span=EMA65_PERIOD).tolist()]
+        return [
+            IndicatorSeries(
+                name=f"ema{EMA65_PERIOD}",
+                label=f"EMA {EMA65_PERIOD} (close, incl. ext hours)",
+                color=EMA65_COLOR,
+                pane=0,
+                series_type="line",
+                points=[
+                    IndicatorPoint(time=c.ts, value=v)
+                    for c, v in zip(candles, ema65)
                 ],
             )
         ]
