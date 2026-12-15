@@ -1,20 +1,22 @@
-"""
-Centralized application settings (pydantic-settings).
-
-The .env file lives in C:/codebase/env-repo/ and is loaded once at import
-time. Add new env vars here as typed fields — pydantic will fail fast at
-startup if anything required is missing.
-"""
-from typing import List
+import os
+import sys
 from pathlib import Path
-from pydantic import field_validator
-from pydantic_settings import BaseSettings
+from typing import List
 
-# IB connection fields (IB_HOST / IB_PORT / IB_CLIENT_ID) come from
-# this mixin -- declared in ONE place across every project that talks
-# to IB. Env-key names unchanged, so the existing 30_ReviewApp.env file
-# keeps working.
+from pydantic import field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
 from data_sources.ib._config import IBSourceConfig
+
+
+def _default_env_repo() -> Path:
+    if sys.platform == "win32":
+        return Path("C:/codebase/env-repo")
+    return Path.home() / "codebase" / "env-repo"
+
+
+ENV_REPO = Path(os.getenv("ENV_REPO", _default_env_repo()))
+ENV_FILE = ENV_REPO / "30_ReviewApp.env"
 
 
 class Settings(IBSourceConfig, BaseSettings):
@@ -22,7 +24,6 @@ class Settings(IBSourceConfig, BaseSettings):
     DATABASE_URL: str
 
     # --- Interactive Brokers ---
-    # IB_HOST / IB_PORT / IB_CLIENT_ID inherited from IBSourceConfig above.
     IB_CLIENT_ID: int
 
     # --- API ---
@@ -30,37 +31,25 @@ class Settings(IBSourceConfig, BaseSettings):
     ALLOWED_ORIGINS: str
 
     # --- Anthropic (Weekly Review) ---
-    # Drop your key into the .env file when ready. Empty by default so the
-    # backend boots without it; the /api/reviews endpoint returns a clean
-    # 503 if it's missing rather than crashing at startup.
     ANTHROPIC_API_KEY: str
-    # Model used to generate weekly trade reviews. Override in .env to use
-    # Opus for deeper analysis or Haiku for cheap/fast drafts.
     ANTHROPIC_MODEL: str
+    TIMEZONE: str
 
-    TIMEZONE:str
-
-
-    # --- IB Flex Web Service (historical executions with accurate timestamps) ---
-    # Set up a Flex Query in IB Account Management → Reports → Flex Queries that
-    # includes "Trades" / "Executions" with at least: execID, symbol, buySell,
-    # quantity, price, dateTime (or tradeDate+tradeTime). Then create a Flex
-    # Token under "Flex Web Service Configuration" and put both values here.
+    # --- IB Flex Web Service ---
     IB_FLEX_TOKEN: str
     IB_FLEX_QUERY_ID: str
 
     @field_validator("ALLOWED_ORIGINS")
+    @classmethod
     def parse_allowed_origins(cls, v: str) -> List[str]:
         return v.split(",") if v else []
 
-
-
-    class Config:
-        ENV_REPO = Path("C:/codebase/env-repo")
-        # TODO: rename to <project>.env when you copy this template
-        env_file = ENV_REPO / "30_ReviewApp.env"
-        env_file_encoding = "utf-8"
-        case_sensitive = True
+    model_config = SettingsConfigDict(
+        env_file=ENV_FILE if ENV_FILE.is_file() else None,
+        env_file_encoding="utf-8",
+        case_sensitive=True,
+        extra="ignore",
+    )
 
 
 settings = Settings()

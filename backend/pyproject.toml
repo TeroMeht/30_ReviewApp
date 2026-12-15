@@ -7,8 +7,8 @@ requires-python = ">=3.12"
 dependencies = [
     "anthropic>=0.40.0",
     "asyncpg>=0.31.0",
-    "data_sources @ file:///C:/codebase/prod/data_sources",
-    "indicators @ file:///C:/codebase/prod/indicators",
+    "data_sources",
+    "indicators",
     "fastapi[all]>=0.128.0",
     "ib-async>=2.1.0",
     "pydantic-settings>=2.12.0",
@@ -16,3 +16,7 @@ dependencies = [
     "sqlalchemy>=2.0.46",
     "uvicorn>=0.40.0",
 ]
+
+[tool.uv.sources]
+data_sources = { path = "../../data_sources" }
+indicators   = { path = "../../indicators" }

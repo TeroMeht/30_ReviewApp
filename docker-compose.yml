@@ -1,0 +1,47 @@
+services:
+  postgres:
+    image: postgres:17
+    container_name: 30_ReviewApp-postgres
+    restart: unless-stopped
+    env_file:
+      - /home/tero/codebase/env-repo/30_ReviewApp.env
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5434:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d 30_ReviewApp"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      additional_contexts:
+        data_sources: /home/tero/codebase/prod/data_sources
+        indicators: /home/tero/codebase/prod/indicators
+    container_name: 30_ReviewApp-backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - /home/tero/codebase/env-repo/30_ReviewApp.env
+
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        BACKEND_URL: http://backend:8000
+    container_name: 30_ReviewApp-frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "127.0.0.1:3000:3000"
+
+volumes:
+  postgres_data:

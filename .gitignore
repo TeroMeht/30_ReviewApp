@@ -1,8 +1,47 @@
-# Top-level catch-all. Sub-packages have their own .gitignore.
-.venv/
-__pycache__/
-node_modules/
-.next/
-.env
+# ---- Secrets and data (must never be committed) ----
+.env*
 *.env
 !.env.example
+!*.env.example
+*.sql
+*.sql.gz
+*.dump
+*.pem
+
+# ---- Python ----
+.venv/
+__pycache__/
+*.py[oc]
+*.egg-info/
+build/
+dist/
+wheels/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# ---- Node / Next.js ----
+node_modules/
+.pnp
+.pnp.*
+.yarn/*
+!.yarn/patches
+!.yarn/plugins
+!.yarn/releases
+!.yarn/versions
+.next/
+out/
+coverage/
+*.tsbuildinfo
+next-env.d.ts
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+.vercel
+
+# ---- OS / editor ----
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
