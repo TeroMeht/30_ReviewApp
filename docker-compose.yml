@@ -20,8 +20,8 @@ services:
       context: .
       dockerfile: backend/Dockerfile
       additional_contexts:
-        data_sources: /home/tero/codebase/prod/data_sources
-        indicators: /home/tero/codebase/prod/indicators
+        data_sources: ../data_sources
+        indicators: ../indicators
     container_name: 30_ReviewApp-backend
     restart: unless-stopped
     depends_on:
