@@ -32,7 +32,9 @@ services:
     environment:
       IB_HOST: ibkr-paper-ib-gateway-1
       IB_PORT: "4004"
-
+    networks:
+      - default
+      - ib-net
 
   frontend:
     build:
@@ -45,6 +47,10 @@ services:
       - backend
     ports:
       - "127.0.0.1:3000:3000"
+
+networks:
+  ib-net:
+    external: true
 
 volumes:
   postgres_data:
