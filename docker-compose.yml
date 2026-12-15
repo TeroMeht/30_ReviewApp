@@ -29,6 +29,9 @@ services:
         condition: service_healthy
     env_file:
       - /home/tero/codebase/env-repo/30_ReviewApp.env
+    environment:
+      IB_HOST: ibkr-paper-ib-gateway-1
+      IB_PORT: "4004"
 
 
   frontend:
