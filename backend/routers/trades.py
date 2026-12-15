@@ -9,7 +9,7 @@ import asyncpg
 
 from data_sources.ib._client import IBSource
 from core.config import settings
-from dependencies import get_db_conn, get_db_pool, get_ib_source
+from dependencies import get_db_conn, get_db_pool, get_connected_ib_source
 from helpers.speed_metrics import compute_speed_series, DEFAULT_RELATR_THRESHOLD
 from schemas.api_schemas import (
     Trade,
@@ -120,7 +120,7 @@ async def sync_trades(
 async def fetch_bars_batch(
     db_conn=Depends(get_db_conn),
     db_pool: asyncpg.Pool = Depends(get_db_pool),
-    source: IBSource = Depends(get_ib_source),
+    source: IBSource = Depends(get_connected_ib_source),
 ):
     """
     "Update Market Data" button entry point.
@@ -129,8 +129,7 @@ async def fetch_bars_batch(
         raise HTTPException(
             status_code=503,
             detail=(
-                "IBKR is not connected. Start TWS / IB Gateway and restart "
-                "the backend."
+                "Could not connect to IB Gateway"
             ),
         )
 

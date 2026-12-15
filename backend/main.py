@@ -62,19 +62,7 @@ async def lifespan(app: FastAPI):
             await create_playbook_table(conn)
             await create_weekly_reviews_table(conn)
 
-        # Open the IB socket. On failure log and continue -- routes
-        # that need IB check isConnected() and return 503 themselves.
-        try:
-            await ib_connect(ib_source)
-
-        except Exception as e:
-            logger.warning(
-                "IBKR connect failed at startup (%s). Backend will boot; "
-                "market-data routes will return 503 until TWS / IB Gateway "
-                "is running AND the backend is restarted.",
-                e,
-            )
-
+        logger.info("DB pool created and tables ensured")
         app.state.ib_source = ib_source
         app.state.db_pool = db_pool
         logger.info("Backend ready.")

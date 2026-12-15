@@ -1,27 +1,34 @@
-"""
-FastAPI dependency providers.
-
-Routes do ``source: IBSource = Depends(get_ib_source)`` /
-``conn = Depends(get_db_conn)`` -- the shared ``IBSource`` and asyncpg
-pool are stashed on ``app.state`` during the lifespan startup in
-``main.py``.
-
-The IB socket is opened once at startup (see ``main.py``'s lifespan).
-Routes that need it just check ``source.ib.isConnected()`` and
-return 503 if it isn't up. No lazy reconnect, no lock -- if TWS goes
-down after boot, restart the backend.
-"""
 from typing import AsyncGenerator
-from fastapi import Request
+from fastapi import HTTPException, Request
 import asyncpg
+import asyncio
+import logging
 
-from data_sources.ib._client import IBSource
+from data_sources.ib._client import IBSource, connect as ib_connect
+logger = logging.getLogger(__name__)
+_ib_lock = asyncio.Lock()
 
+async def get_connected_ib_source(request: Request) -> IBSource:
+    """Return the IBSource, connecting on first use (or after a drop)."""
+    source: IBSource = request.app.state.ib_source
+    if source.ib.isConnected():
+        return source
 
-def get_ib_source(request: Request) -> IBSource:
-    """Return the process-wide IBSource (may or may not be connected)."""
-    return request.app.state.ib_source
-
+    async with _ib_lock:                      # double-clicks connect only once
+        if source.ib.isConnected():
+            return source
+        try:
+            await asyncio.wait_for(ib_connect(source), timeout=15)
+        except Exception as e:
+            logger.warning("IB connect failed: %r", e)
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    f"Could not connect to IB Gateway "
+                    f"({source.host}:{source.port}, clientId={source.client_id}): {e!r}"
+                ),
+            )
+    return source
 
 async def get_db_conn(
     request: Request,
