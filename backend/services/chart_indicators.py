@@ -21,6 +21,9 @@ from schemas.api_schemas import (
 )
 
 from core.config import settings
+import logging
+
+logger = logging.getLogger(__name__)
 
 # ─── Chart conventions ────────────────────────────────────────────────────────
 
@@ -47,21 +50,7 @@ SPEED_COLOR:  str = "#ea580c"   # orange (sub-pane 3)
 def _to_candle_rows(
     bars: Sequence[BarRowSchema], symbol: str,
 ) -> list[CandleRow]:
-    """
-    Adapt DB ``BarRow`` (pydantic, Decimal-typed, Helsinki-tz-aware
-    ``time``) into the canonical ``CandleRow`` shape.
 
-    Both timestamp shapes are filled:
-
-      * ``ts``   -- the tz-aware datetime, verbatim, for the chart's
-                    ``IndicatorPoint.time`` axis.
-      * ``date`` + ``time`` -- Helsinki-local session date + time-of-day
-                    so ``avg_volume_model`` groups on the same wall-clock
-                    slot the chart's RVOL was built around.
-
-    Indicator slots start ``None`` and get filled in place by the
-    build below -- mirrors ``SymbolSessionState.apply_bar`` in 22/32.
-    """
     tz = ZoneInfo(VWAP_ANCHOR_TZ)
     out: list[CandleRow] = []
     for b in bars:
@@ -83,12 +72,6 @@ def _to_candle_rows(
 
 
 def _candle_df(candles: Sequence[CandleRow]) -> pd.DataFrame:
-    """DataFrame shape the shared ``*_series`` functions expect.
-
-    Default integer index (0..N-1) is aligned with the ``candles``
-    list so we can write results back onto the CandleRow slots by
-    position without an extra id column.
-    """
     return pd.DataFrame({
         "symbol": [c.symbol for c in candles],
         "time":   [c.time   for c in candles],
@@ -106,47 +89,65 @@ def _session_anchor_date(
     anchor_minute: int,
     tz: ZoneInfo,
 ) -> date_cls:
-    """
-    Calendar date (in ``tz``) of the most recent session-anchor at or
-    before ``ts``. Used to split bars into "prior-days baseline" vs
-    "trade-day line".
-
-    Kept local because 'which 24h session does this bar belong to' is
-    chart-domain logic -- the anchor time and timezone are chart
-    config, not general indicator math -- so it doesn't belong on the
-    shared ``indicators`` package.
-    """
+    
     local = ts.astimezone(tz)
     if (local.hour, local.minute) >= (anchor_hour, anchor_minute):
         return local.date()
     return (local - timedelta(days=1)).date()
 
 
-def _last_daily_atr(
+def _local_date(ts: datetime, tz: ZoneInfo) -> date_cls:
+    """Calendar date of ``ts`` in ``tz`` (naive timestamps are assumed to be in ``tz``)."""
+    return (ts if ts.tzinfo else ts.replace(tzinfo=tz)).astimezone(tz).date()
+
+
+def _prior_day_atr(
     daily_bars: Optional[Sequence[BarRowSchema]],
+    trade_day: Optional[date_cls],
+    tz: ZoneInfo,
+    symbol: str = "",
 ) -> Optional[float]:
-    """Most recent non-NaN daily ATR value, or ``None`` if unavailable."""
-    if not daily_bars:
+    """
+    Latest daily ATR using only bars strictly before ``trade_day``
+    (no lookahead). ``None`` if there are no usable bars.
+    """
+    all_bars = list(daily_bars or [])
+    rows = [
+        (_local_date(b.time, tz), float(b.high), float(b.low), float(b.close))
+        for b in all_bars
+        if trade_day is None or _local_date(b.time, tz) < trade_day
+    ]
+    if not rows:
+        logger.warning("ATR%d %s trade_day=%s: no daily bars before trade day "
+                       "(%d bars supplied)", ATR_PERIOD, symbol, trade_day, len(all_bars))
         return None
-    high  = pd.Series([float(b.high)  for b in daily_bars])
-    low   = pd.Series([float(b.low)   for b in daily_bars])
-    close = pd.Series([float(b.close) for b in daily_bars])
-    s = atr_series(high, low, close, span=ATR_PERIOD).dropna()
-    if s.empty:
-        return None
-    return float(s.iloc[-1])
 
-
-def _f(x) -> Optional[float]:
-    """NaN / None -> None; anything else -> float()."""
-    if x is None:
+    dates, high, low, close = zip(*rows)
+    high, low, close = pd.Series(high), pd.Series(low), pd.Series(close)
+    atr = atr_series(high, low, close, span=ATR_PERIOD).dropna()
+    if atr.empty:
+        logger.warning("ATR%d %s trade_day=%s: ATR empty from %d bars",
+                       ATR_PERIOD, symbol, trade_day, len(rows))
         return None
-    try:
-        if pd.isna(x):
-            return None
-    except (TypeError, ValueError):
-        pass
-    return float(x)
+    value = float(atr.iloc[-1])
+
+    # Debug table. TR is recomputed here for display only;
+    # the ATR column is the real atr_series output.
+    frame = pd.DataFrame({"date": dates, "high": high, "low": low, "close": close})
+    frame["tr"] = pd.concat(
+        [high - low, (high - close.shift()).abs(), (low - close.shift()).abs()],
+        axis=1,
+    ).max(axis=1)
+    frame["atr"] = atr.reindex(frame.index)
+
+    logger.info(
+        "ATR%d %s trade_day=%s used=%.4f | bars used=%d (%s .. %s), "
+        "excluded (>= trade day)=%d\n%s",
+        ATR_PERIOD, symbol, trade_day, value,
+        len(rows), dates[0], dates[-1], len(all_bars) - len(rows),
+        frame.tail(20).round(4).to_string(index=False),
+    )
+    return value
 
 
 # ─── Public entrypoint ───────────────────────────────────────────────────────
@@ -175,19 +176,16 @@ def build_indicators(
                 pane=0,
                 series_type="line",
                 points=[
-                    IndicatorPoint(time=c.ts, value=_f(v))
+                    IndicatorPoint(time=c.ts, value=v)
                     for c, v in zip(candles, sma_vals)
                 ],
             )
         ]
 
     # ─── 30-min chart: EMA65 on close over ALL bars ────────────────────
-    # Includes pre-market and after-hours (intraday bars are fetched
-    # with useRTH=False), so the line is continuous through extended
-    # hours. Runs over the whole 30-day slice, no reset.
     if timeframe == "30min":
         closes = pd.Series([c.close for c in candles])
-        ema65 = [_f(v) for v in ema_series(closes, span=EMA65_PERIOD).tolist()]
+        ema65 = ema_series(closes, span=EMA65_PERIOD).tolist()
         return [
             IndicatorSeries(
                 name=f"ema{EMA65_PERIOD}",
@@ -212,8 +210,6 @@ def build_indicators(
     ema_vals = ema_series(df["close"], span=EMA_PERIOD).tolist()
 
     # ─── Pane 0: anchored VWAP -- reset per 11:00 Helsinki session by
-    # slicing bars into sessions and calling the shared cumulative
-    # vwap_series on each slice. Same math, chart-domain slicing.
     session_ids: list[date_cls] = [
         _session_anchor_date(c.ts, VWAP_ANCHOR_HOUR, VWAP_ANCHOR_MINUTE, tz)
         for c in candles
@@ -224,12 +220,12 @@ def build_indicators(
     for _, g in df.groupby("_session", sort=False):
         v = vwap_series(g["open"], g["high"], g["low"], g["close"], g["volume"])
         for idx, val in zip(g.index, v.tolist()):
-            vwap_vals[idx] = _f(val)
+            vwap_vals[idx] = val
 
     # Fold results back onto the CandleRow slots -- same enriched-bar
     # shape 22 / 32 use downstream.
     for c, e, v in zip(candles, ema_vals, vwap_vals):
-        c.ema9 = _f(e)
+        c.ema9 = e
         c.vwap = v
 
     times = [c.ts for c in candles]
@@ -263,10 +259,12 @@ def build_indicators(
     ]
 
     # ─── Pane 1: Relatr -- (VWAP - Close) / daily ATR.
-    atr_scalar = _last_daily_atr(daily_bars)
-    if atr_scalar is not None and atr_scalar > 0:
+    trade_day  = session_ids[-1] if session_ids else None
+    atr_scalar = _prior_day_atr(daily_bars, trade_day, tz, symbol)
+    
+    if atr_scalar:  # not None and > 0
         for c in candles:
-            if c.vwap is not None:
+            if pd.notna(c.vwap):
                 c.relatr = next_relatr(c.vwap, c.close, atr_scalar)
 
     series.append(
@@ -306,7 +304,7 @@ def build_indicators(
             baseline = avg_volume_model(prior_df, k=None)
             rvol_df = rvol_series(trade_df, baseline)
             for pos, val in zip(trade_positions, rvol_df["rvol"].tolist()):
-                candles[pos].rvol = _f(val)
+                candles[pos].rvol = val
 
     series.append(
         IndicatorSeries(
@@ -323,9 +321,6 @@ def build_indicators(
     )
 
     # ─── Pane 3: Speed of move -- %/bar since the last EMA9 cross-down.
-    # Runs continuously while an anchor is active (bars between a
-    # close-crosses-BELOW-EMA9 and the next close-crosses-ABOVE). Bars
-    # with no active anchor come back as None -> the chart draws a gap.
     ema9_by_time = {c.ts: c.ema9 for c in candles}
     speed_by_time = compute_speed_series(
         bars, ema9_by_time=ema9_by_time, direction="long",

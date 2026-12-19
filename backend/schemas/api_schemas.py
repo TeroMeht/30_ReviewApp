@@ -1,5 +1,9 @@
 
-from pydantic import BaseModel, Field
+import math
+
+import math
+
+from pydantic import BaseModel, Field, field_validator
 from datetime import date, time
 from datetime import datetime
 from typing import Optional,Any
@@ -30,13 +34,6 @@ class CategoryUpdate(BaseModel):
 
 
 # ─── Order-level trade-review categories ─────────────────────────────────────
-#
-# One row per IB order (iborderid). Categories:
-#   1 — Followed plan, made money.
-#   2 — Followed plan, stopped out at predefined stop.
-#   3 — Off-plan (FOMO / revenge), lost money.
-#   4 — Off-plan, made money in the end.
-# Absence of a row = uncategorised (the UI treats missing as "no pick").
 
 class OrderCategory(BaseModel):
     """One (iborderid → category) assignment stored in order_categories."""
@@ -58,24 +55,7 @@ class OrderCategoryUpsert(BaseModel):
 # ─── Trade Models ─────────────────────────────────────────────────────────────
 
 class Trade(BaseModel):
-    """A trade row as stored / returned from the DB.
 
-    ``setup`` is a free-form text label (taxonomy enforced in the UI).
-
-    ``execution_count`` is opt-in: most endpoints leave it as None. The
-    /trades/{id}/day and /trades/{id}/week endpoints populate it with
-    COUNT(DISTINCT iborderid) so the daily and weekly tables can show how
-    many distinct orders made up each trade (multiple fills sharing the
-    same iborderid count as one).
-
-    ``realized_pnl`` is also opt-in and populated by /trades/{id}/day and
-    /trades/{id}/week. It is FIFO realised P/L: only the quantity closed
-    by this trade's executions counts (partial exits included, still-open
-    part excluded), plus SUM(ibCommission) of this trade's executions
-    (stored negative). See services/realized_pnl.py. Returned as a string so the API stays
-    Decimal-safe; the frontend parses it. Will be None if the trade has
-    no executions yet.
-    """
     tradeid: int
     symbol: str
     date: datetime
@@ -84,10 +64,6 @@ class Trade(BaseModel):
     notes: Optional[str] = None
     execution_count: Optional[int] = None
     realized_pnl: Optional[Decimal] = None
-    # Opt-in like execution_count: populated by /trades/{id}/day and
-    # /trades/{id}/week so the tables can flag trades that still have
-    # uncategorised orders (distinct iborderids with no matching
-    # order_categories row). None on every other read.
     uncategorized_count: Optional[int] = None
 
 
@@ -110,24 +86,11 @@ class TradeUpdate(BaseModel):
 
 
 class ManualTradeEntry(BaseModel):
-    """A manually-entered trade — no executions backing it.
-
-    `date` is a calendar date (no time). The backend localises it to
-    Helsinki midnight before inserting to satisfy the (symbol, local-day)
-    unique index on trades.
-    """
     symbol: str = Field(min_length=1)
     date: date
 
 
 class TradeSyncRequest(BaseModel):
-    """Optional body for POST /api/trades/sync.
-
-    `manual_trades` are inserted FIRST (with ON CONFLICT DO NOTHING on
-    the (symbol, local-day) unique index). Then the executions
-    auto-bucket runs as usual, linking executions that match those
-    (symbol, day) buckets to the manual trade.
-    """
     manual_trades: list[ManualTradeEntry] = []
 
 
@@ -135,14 +98,9 @@ class TradeSyncResult(BaseModel):
     """Returned by POST /api/trades/sync (and used internally after insert)."""
     trades_created: int
     executions_linked: int
-    # Of `trades_created`, how many came from the manual_trades request
-    # input vs. the auto-bucket from executions.
     manual_trades_created: int = 0
     manual_trades_skipped: int = 0
     trades_created_ids: list[int] = []
-    # Full Trade rows for everything just inserted, so the UI can render
-    # the new trades table without a second roundtrip. Manual + auto rows
-    # are concatenated; manual entries always come first.
     trades_created_rows: list["Trade"] = []
 
 
@@ -204,14 +162,13 @@ class BarRow(BaseModel):
 
 
 class IndicatorPoint(BaseModel):
-    """One indicator sample.
-
-    `time` is the timestamp of the underlying bar — frontend matches points
-    to candles by exact timestamp. `value` is None for warm-up bars and
-    any point where the indicator isn't defined yet (e.g. start of a VWAP
-    session before any volume has accumulated)."""
     time: datetime
     value: Optional[float] = None
+    
+    @field_validator("value", mode="before")
+    @classmethod
+    def _nan_to_none(cls, v):
+        return None if v is not None and math.isnan(float(v)) else v
 
 
 class IndicatorSeries(BaseModel):
