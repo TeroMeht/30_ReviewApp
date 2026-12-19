@@ -1,27 +1,14 @@
-"""
-setup_playbook table: per-setup strategy notes for the Playbook page.
-
-One row per setup label (the free-form strings that appear in
-``trades.observed_setup``). Notes are structured rather than a single
-markdown blob so the playbook stays scannable across setups.
-
-The setup label itself is the primary key — there's no auto-id. The
-label is treated case-sensitively to match the rest of the app
-(``observed_setup`` is a TEXT[] of free-form strings; we don't
-normalise casing anywhere else, so we don't here either).
-
-There is no FK from this table to ``trades.observed_setup`` — the
-labels are user-editable strings that drift over time, and we'd rather
-keep stale notes around than cascade-delete them when a label rotates
-out of recent observation. The Playbook page hides setups with no
-recent trades, so stale notes are simply invisible until the label
-appears again.
-"""
-
 import asyncpg
 
 import logging
 logger = logging.getLogger(__name__)
+from datetime import date
+from typing import Optional
+
+from schemas.api_schemas import PlaybookGalleryTrade
+
+
+
 
 
 async def create_playbook_table(db_conn: asyncpg.Connection) -> None:
@@ -56,3 +43,56 @@ async def create_playbook_table(db_conn: asyncpg.Connection) -> None:
         )
     """)
     logger.info("Created setup_playbook table")
+
+
+
+async def fetch_playbook_trades(
+    db_conn: asyncpg.Connection,
+    *,
+    setups: Optional[list[str]] = None,
+    ratings: Optional[list[str]] = None,
+    since: Optional[date] = None,
+    timezone: str,
+) -> list[PlaybookGalleryTrade]:
+    """
+    Trades matching the optional setup / rating / start-date filters, newest first.
+    ``since`` is compared against the trade date in ``timezone``.
+    Trades without executions are included.
+    """
+    where = ["TRUE"]
+    args: list = []
+
+    if setups:
+        args.append(setups)
+        where.append(f"t.setup = ANY(${len(args)}::text[])")
+    if ratings:
+        args.append(ratings)
+        where.append(f"t.category = ANY(${len(args)}::text[])")
+    if since is not None:
+        args.append(since)
+        since_pos = len(args)
+        args.append(timezone)
+        where.append(
+            f"(t.date AT TIME ZONE ${len(args)}::text)::date >= ${since_pos}::date"
+        )
+
+    rows = await db_conn.fetch(
+        f"""
+        SELECT t.tradeid, t.symbol, t.date, t.setup, t.category
+        FROM trades t
+        WHERE {" AND ".join(where)}
+        ORDER BY t.date DESC, t.tradeid DESC
+        """,
+        *args,
+    )
+    return [
+        PlaybookGalleryTrade(
+            tradeid=r["tradeid"],
+            symbol=r["symbol"],
+            date=r["date"],
+            setup=r["setup"],
+            rating=r["category"],
+        )
+        for r in rows
+    ]
+

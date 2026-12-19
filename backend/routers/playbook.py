@@ -1,29 +1,18 @@
-"""
-Playbook endpoint — a filterable gallery of trades for studying 2-min charts.
-
-Backed by:
-  • trades.setup    (TEXT) — the setup label, e.g. "Reversal long".
-  • trades.category (TEXT) — the quality rating, e.g. "A+".
-
-The old per-setup strategy notes (setup_playbook table) are no longer
-exposed. The table is left in the database untouched so no data is lost.
-"""
-
 from datetime import date, datetime, timedelta
 from typing import Optional
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query,HTTPException
 
 from dependencies import get_db_conn
 from core.config import settings
 from schemas.api_schemas import (
     PlaybookGalleryResponse,
-    PlaybookGalleryTrade,
 )
 
 import logging
 logger = logging.getLogger(__name__)
+from db.playbook import fetch_playbook_trades
 
 
 router = APIRouter(
@@ -58,50 +47,20 @@ async def list_playbook_trades(
     ),
     db_conn=Depends(get_db_conn),
 ) -> PlaybookGalleryResponse:
-    """Trades matching the setup / rating / window filters, newest first.
-
-    Trades without executions (e.g. manually added ones) are included —
-    they still have 2-min bars, just no fill markers on the chart.
-    """
-    start_monday = _window_start(weeks)
-
-    where = ["TRUE"]
-    args: list = []
-
-    if setup:
-        args.append(setup)
-        where.append(f"t.setup = ANY(${len(args)}::text[])")
-    if rating:
-        args.append(rating)
-        where.append(f"t.category = ANY(${len(args)}::text[])")
-    if start_monday is not None:
-        args.append(start_monday)
-        where.append(
-            f"(t.date AT TIME ZONE '{settings.TIMEZONE}')::date >= ${len(args)}::date"
+    try:
+        trades = await fetch_playbook_trades(
+            db_conn,
+            setups=setup,
+            ratings=rating,
+            since=_window_start(weeks),
+            timezone=settings.TIMEZONE,
         )
-
-    sql = f"""
-        SELECT t.tradeid, t.symbol, t.date, t.setup, t.category
-        FROM trades t
-        WHERE {" AND ".join(where)}
-        ORDER BY t.date DESC, t.tradeid DESC
-    """
-    rows = await db_conn.fetch(sql, *args)
-
-    trades = [
-        PlaybookGalleryTrade(
-            tradeid=r["tradeid"],
-            symbol=r["symbol"],
-            date=r["date"],
-            setup=r["setup"],
-            rating=r["category"],
-        )
-        for r in rows
-    ]
+    except Exception as e:
+        logger.exception("Failed to list playbook trades")
+        raise HTTPException(status_code=500, detail=f"Failed to list playbook trades: {e}")
 
     logger.info(
         "playbook trades listed | setup=%s rating=%s weeks=%s count=%d",
         setup, rating, "all" if weeks is None else weeks, len(trades),
     )
-
     return PlaybookGalleryResponse(weeks=weeks, trades=trades)

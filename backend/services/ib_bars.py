@@ -8,28 +8,32 @@ import asyncpg
 
 from data_sources.ib._client import IBSource
 from data_sources.ib._source import IBHistoricalSource
-
+from data_sources._base import BarSize, HistoryWindow
 from schemas.api_schemas import (
     Trade,
     BarFetchResult,
     BarFetchTimeframeResult,
 )
 from db.trades import fetch_trade_by_id
-from db.trade_bars import (
-    TIMEFRAMES,
-    TimeframeSpec,
-    BarRow,
-    count_bars,
-    insert_bars,
+from db.ib_bars import (
+    TimeframeSpec, BarRow, count_bars, insert_bars,
+    fetch_bar_counts_for_trades as _db_fetch_bar_counts,
+    find_incomplete_tradeids as _db_find_incomplete,
 )
 
 import logging
 logger = logging.getLogger(__name__)
 from core.config import settings
 
+TIMEFRAMES: list[TimeframeSpec] = [
+    TimeframeSpec("daily", "trade_bars_daily", HistoryWindow(BarSize.DAILY,  365, end=None)),
+    TimeframeSpec("30min", "trade_bars_30min", HistoryWindow(BarSize.MIN_30, 30,  end=None)),
+    TimeframeSpec("2min",  "trade_bars_2min",  HistoryWindow(BarSize.MIN_2,  5,   end=None)),
+]
 
 
-
+# Fast lookup by label.
+TIMEFRAME_BY_LABEL: dict[str, TimeframeSpec] = {t.label: t for t in TIMEFRAMES}
 
 # In-memory fetch status (reset on restart).
 _IN_FLIGHT: set[int] = set()
@@ -37,14 +41,6 @@ _LAST_ERROR: dict[int, str] = {}
 
 
 def _make_historical(source: IBSource) -> IBHistoricalSource:
-    """Build the IB adapter with 30_ReviewApp defaults.
-
-    ``format_date=2`` -> intraday ``bar.date`` comes back as a
-    tz-aware UTC datetime, which ``_bar_time_to_datetime`` can safely
-    convert to Helsinki. Without it, intraday bar.date would be naive
-    in the IB account's local time and there's no reliable way for us
-    to interpret that from here.
-    """
     return IBHistoricalSource(source, format_date=2)
 
 
@@ -70,41 +66,10 @@ def compute_bar_status(tradeid: int, bar_counts: dict[str, int]) -> str:
     return "pending"
 
 
-async def fetch_bar_counts_for_trades(
-    db_conn: asyncpg.Connection,
-    tradeids: list[int],
-) -> dict[int, dict[str, int]]:
-    """For each tradeid, return a {timeframe_label: row_count} map."""
-    out: dict[int, dict[str, int]] = {tid: {tf.label: 0 for tf in TIMEFRAMES} for tid in tradeids}
-    if not tradeids:
-        return out
-    for tf in TIMEFRAMES:
-        rows = await db_conn.fetch(
-            f"""
-            SELECT tradeid, COUNT(*) AS n
-            FROM {tf.table}
-            WHERE tradeid = ANY($1::int[])
-            GROUP BY tradeid
-            """,
-            tradeids,
-        )
-        for r in rows:
-            out[int(r["tradeid"])][tf.label] = int(r["n"])
-    return out
-
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
 
 def _bar_time_to_datetime(d) -> datetime:
-    """Normalize an IncomingBar.date value to a tz-aware Helsinki datetime.
-
-    For intraday bars (via IBHistoricalSource(format_date=2)), .date is
-    a tz-aware UTC datetime -> convert to Helsinki. For daily bars,
-    .date is a datetime.date -> midnight Helsinki.
-
-    A NAIVE datetime is treated as UTC (defensive; shouldn't happen when
-    the adapter is built with format_date=2).
-    """
     if isinstance(d, datetime):
         dt_utc = d if d.tzinfo is not None else d.replace(tzinfo=timezone.utc)
         return dt_utc.astimezone(ZoneInfo(settings.TIMEZONE))
@@ -122,6 +87,13 @@ def _window_end_for_trade(trade_date: datetime) -> datetime:
 
 
 # ─── Per-timeframe fetch ──────────────────────────────────────────────────────
+
+async def fetch_bar_counts_for_trades(db_conn, tradeids):
+    return await _db_fetch_bar_counts(db_conn, tradeids, TIMEFRAMES)
+
+async def find_incomplete_tradeids(db_conn):
+    return await _db_find_incomplete(db_conn, TIMEFRAMES)
+
 
 async def _fetch_one_timeframe(
     historical: IBHistoricalSource,
@@ -209,17 +181,7 @@ async def fetch_bars_for_trade(
     db_pool: asyncpg.Pool,
     trade: Trade,
 ) -> BarFetchResult:
-    """
-    Fetch all timeframes for a single trade, one at a time (serial).
 
-    Each timeframe gets its own pooled DB connection. Per-timeframe
-    failures are recorded but don't stop the remaining timeframes.
-
-    Connection-readiness is the caller's problem -- the /fetch-bars-batch
-    route checks ``source.ib.isConnected()`` and returns 503 before this
-    ever gets called. If the socket drops mid-batch, individual fetch
-    calls raise and the per-timeframe error branch records it.
-    """
     results: list[BarFetchTimeframeResult] = []
     for tf in TIMEFRAMES:
         async with db_pool.acquire() as conn:
@@ -240,20 +202,6 @@ async def fetch_bars_for_trade(
 
 # ─── Incomplete-trade discovery ───────────────────────────────────────────────
 
-async def find_incomplete_tradeids(db_conn: asyncpg.Connection) -> list[int]:
-    """Return tradeids missing at least one timeframe of bar data."""
-    not_exists_clauses = " OR ".join(
-        f"NOT EXISTS (SELECT 1 FROM {tf.table} WHERE tradeid = t.tradeid)"
-        for tf in TIMEFRAMES
-    )
-    sql = f"""
-        SELECT t.tradeid
-        FROM trades t
-        WHERE {not_exists_clauses}
-        ORDER BY t.tradeid ASC
-    """
-    rows = await db_conn.fetch(sql)
-    return [int(r["tradeid"]) for r in rows]
 
 
 # ─── Batch / queue ────────────────────────────────────────────────────────────

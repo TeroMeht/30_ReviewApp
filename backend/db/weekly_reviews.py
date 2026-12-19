@@ -1,23 +1,3 @@
-"""
-weekly_reviews table: one stored Claude-generated trade review per week.
-
-One row per ``week_start`` (the Monday, Europe/Helsinki, that anchors the
-week — same bucketing convention as the analytics module). Re-generating a
-week overwrites the existing row (UPSERT), so there's always at most one
-current review per week, but the row is kept so the user can revisit past
-reviews and so future generations can read prior weeks' reviews for
-cross-week context.
-
-Columns:
-  * week_start  — Monday (local) anchoring the week. PRIMARY KEY.
-  * model       — the Anthropic model string that produced the review.
-  * content     — the review itself, markdown.
-  * stats       — JSONB snapshot of the aggregate numbers the prompt was
-                  built from (pnl, trade count, win rate, deviations …),
-                  so the page can show headline figures without recomputing.
-  * created_at  — when this review was generated.
-"""
-
 import json
 from datetime import date
 from typing import Optional

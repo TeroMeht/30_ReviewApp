@@ -3,7 +3,12 @@ from typing import List
 from services.ib_flex import fetch_executions_from_ib
 from db.executions import (
     insert_executions,
+    fetch_executions_for_trade,
 )
+
+import logging
+logger = logging.getLogger(__name__)
+
 from schemas.api_schemas import Execution
 from dependencies import get_db_conn
 
@@ -13,7 +18,14 @@ router = APIRouter(
 )
 
 
-
+@router.get("/{tradeid}/executions", response_model=list[Execution])
+async def list_trade_executions(tradeid: int, db_conn=Depends(get_db_conn)):
+    """All executions linked to this trade, ordered by fill time."""
+    try:
+        return await fetch_executions_for_trade(db_conn, tradeid)
+    except Exception as e:
+        logger.exception("Failed to list executions for tradeid=%d", tradeid)
+        raise HTTPException(status_code=500, detail=f"Failed to fetch executions: {e}")
 
 
 @router.get("/ib", response_model=List[Execution])

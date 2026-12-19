@@ -1,3 +1,5 @@
+
+from db.init_database import split_dsn,create_database
 from my_logging.logger import setup_logging
 
 # Set up logging first so anything imported below logs through it.
@@ -5,7 +7,7 @@ logger = setup_logging(__name__)
 logger.info("Application backend starting")
 
 from contextlib import asynccontextmanager
-
+from services.ib_bars import TIMEFRAMES
 import asyncpg
 import uvicorn
 from fastapi import FastAPI
@@ -26,14 +28,11 @@ from routers import analytics, executions, order_categories, playbook, reviews, 
 from db.executions import create_executions_table
 from db.order_categories import create_order_categories_table
 from db.trades import create_trades_table
-from db.trade_bars import create_trade_bars_tables
+from db.ib_bars import create_trade_bars_tables
 from db.playbook import create_playbook_table
 from db.weekly_reviews import create_weekly_reviews_table
 
 
-# Process-wide IBSource. Built here, connected in the lifespan below,
-# stashed on app.state, and used by routes via get_ib_source. No lazy
-# reconnect: if TWS goes down after boot, restart the backend.
 ib_source = ib_source_from_config(settings)
 
 
@@ -51,6 +50,13 @@ async def lifespan(app: FastAPI):
     """
     db_pool: asyncpg.Pool | None = None
     try:
+        admin_dsn, db_name = split_dsn(settings.DATABASE_URL)
+        admin = await asyncpg.connect(dsn=admin_dsn)
+        try:
+            await create_database(admin, db_name)
+        finally:
+            await admin.close()
+
         logger.info("Creating DB pool")
         db_pool = await asyncpg.create_pool(dsn=settings.DATABASE_URL)
 
@@ -58,7 +64,7 @@ async def lifespan(app: FastAPI):
             await create_trades_table(conn)
             await create_executions_table(conn)
             await create_order_categories_table(conn)
-            await create_trade_bars_tables(conn)
+            await create_trade_bars_tables(conn, TIMEFRAMES)
             await create_playbook_table(conn)
             await create_weekly_reviews_table(conn)
 

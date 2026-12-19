@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 from typing import List
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from data_sources.ib._config import IBSourceConfig
@@ -38,6 +38,8 @@ class Settings(IBSourceConfig, BaseSettings):
     # --- IB Flex Web Service ---
     IB_FLEX_TOKEN: str
     IB_FLEX_QUERY_ID: str
+
+
 
     @field_validator("ALLOWED_ORIGINS")
     @classmethod

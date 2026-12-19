@@ -87,7 +87,7 @@ function TradeReviewPageInner() {
 
         const [tradeRes, execsRes, neighborsRes] = await Promise.all([
           fetch(`${API_PREFIX}/trades/${tid}`),
-          fetch(`${API_PREFIX}/trades/${tid}/executions`),
+          fetch(`${API_PREFIX}/executions/${tid}/executions`),
           fetch(`${API_PREFIX}/trades/${tid}/neighbors`),
         ]);
 

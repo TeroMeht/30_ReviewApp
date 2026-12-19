@@ -25,7 +25,10 @@ from schemas.api_schemas import (
     BarsResponse,
     NeighborTrades,
 )
+
+
 from db.trades import (
+    fetch_latest_trade,
     insert_trade,
     insert_manual_trades,
     sync_trades_from_executions,
@@ -33,8 +36,9 @@ from db.trades import (
     fetch_trade_by_id,
     update_trade,
     delete_trade,
+    fetch_trade_headers
 )
-from db.trade_bars import TIMEFRAMES, TIMEFRAME_BY_LABEL
+from services.ib_bars import TIMEFRAMES, TIMEFRAME_BY_LABEL
 from services.ib_bars import (
     schedule_bar_fetch_batch,
     find_incomplete_tradeids,
@@ -166,10 +170,7 @@ async def bars_status(
 
     try:
         counts = await fetch_bar_counts_for_trades(db_conn, tradeids)
-        trade_rows = await db_conn.fetch(
-            "SELECT tradeid, symbol, date FROM trades WHERE tradeid = ANY($1::int[])",
-            tradeids,
-        )
+        trade_rows = await fetch_trade_headers(db_conn, tradeids)
     except Exception as e:
         raise HTTPException(
             status_code=500,
@@ -216,18 +217,13 @@ async def list_trades(
 
 @router.get("/latest", response_model=Trade)
 async def get_latest_trade(db_conn=Depends(get_db_conn)):
-    """Return the trade with the largest `date`. Default landing row for the review page."""
-    row = await db_conn.fetchrow(
-        """
-        SELECT tradeid, symbol, date, setup, category, notes
-        FROM trades
-        ORDER BY date DESC, tradeid DESC
-        LIMIT 1
-        """
-    )
-    if row is None:
-        raise HTTPException(status_code=404, detail="No trades yet.")
-    return Trade(**dict(row))
+    try:
+        trade = await fetch_latest_trade(db_conn)
+        if trade is None:
+            raise HTTPException(status_code=404, detail="No trades yet.")
+        return trade
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to fetch latest trade: {e}")
 
 
 @router.get("/{tradeid}", response_model=Trade)
@@ -261,27 +257,7 @@ async def remove_trade(tradeid: int, db_conn=Depends(get_db_conn)):
         raise HTTPException(status_code=500, detail=f"Failed to delete trade: {e}")
 
 
-@router.get("/{tradeid}/executions", response_model=list[Execution])
-async def list_trade_executions(tradeid: int, db_conn=Depends(get_db_conn)):
-    """All executions linked to this trade (via executions.trade_fk = tradeid),
-    ordered by fill time. Shape matches the existing Execution schema."""
-    rows = await db_conn.fetch(
-        """
-        SELECT  tradeid    AS "tradeID",
-                datetime   AS "dateTime",
-                symbol,
-                buysell    AS "buySell",
-                quantity,
-                tradeprice AS "tradePrice",
-                iborderid  AS "ibOrderID",
-                ibcommission AS "ibCommission"
-        FROM    executions
-        WHERE   trade_fk = $1
-        ORDER BY datetime ASC
-        """,
-        tradeid,
-    )
-    return [Execution(**dict(r)) for r in rows]
+
 
 
 @router.get("/{tradeid}/bars", response_model=BarsResponse)

@@ -114,7 +114,25 @@ async def insert_executions(db_conn: asyncpg.Connection,executions: list[Executi
 
 
 
-
+async def fetch_executions_for_trade(db_conn: asyncpg.Connection, tradeid: int) -> list[Execution]:
+    """All executions linked to a trade (executions.trade_fk = tradeid), ordered by fill time."""
+    rows = await db_conn.fetch(
+        """
+        SELECT  tradeid    AS "tradeID",
+                datetime   AS "dateTime",
+                symbol,
+                buysell    AS "buySell",
+                quantity,
+                tradeprice AS "tradePrice",
+                iborderid  AS "ibOrderID",
+                ibcommission AS "ibCommission"
+        FROM    executions
+        WHERE   trade_fk = $1
+        ORDER BY datetime ASC
+        """,
+        tradeid,
+    )
+    return [Execution(**dict(r)) for r in rows]
 
 
 

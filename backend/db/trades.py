@@ -31,23 +31,6 @@ async def create_trades_table(db_conn: asyncpg.Connection) -> None:
 
     if exists:
         logger.info("Trades table already exists, skipping creation")
-        # Forward-compat migration: drop columns that are no longer part
-        # of the simplified trade review model.
-        await db_conn.execute(
-            "ALTER TABLE trades DROP COLUMN IF EXISTS intended_setup"
-        )
-        await db_conn.execute(
-            "ALTER TABLE trades DROP COLUMN IF EXISTS observed_setup"
-        )
-        await db_conn.execute(
-            "ALTER TABLE trades DROP COLUMN IF EXISTS price_action_rating"
-        )
-        await db_conn.execute(
-            "ALTER TABLE trades DROP COLUMN IF EXISTS price_position"
-        )
-        # trade_mfe used to be its own table; drop it if it still exists
-        # from a previous schema version.
-        await db_conn.execute("DROP TABLE IF EXISTS trade_mfe")
         return
 
     await db_conn.execute(f"""
@@ -151,6 +134,27 @@ async def fetch_trade_by_id(db_conn: asyncpg.Connection, tradeid: int) -> Trade:
     if row is None:
         raise ValueError(f"No trade found for tradeid={tradeid}")
     return Trade(**dict(row))
+
+async def fetch_trade_headers(db_conn: asyncpg.Connection,tradeids: list[int]) -> list[asyncpg.Record]:
+    """Return (tradeid, symbol, date) rows for the given trade ids."""
+    if not tradeids:
+        return []
+    return await db_conn.fetch(
+        "SELECT tradeid, symbol, date FROM trades WHERE tradeid = ANY($1::int[])",
+        tradeids,
+    )
+
+async def fetch_latest_trade(db_conn: asyncpg.Connection) -> Trade | None:
+    """Return the trade with the largest `date`, or None if there are no trades."""
+    row = await db_conn.fetchrow(
+        """
+        SELECT tradeid, symbol, date, setup, category, notes
+        FROM trades
+        ORDER BY date DESC, tradeid DESC
+        LIMIT 1
+        """
+    )
+    return Trade(**dict(row)) if row else None
 
 
 async def update_trade(

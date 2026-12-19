@@ -1,37 +1,3 @@
-"""
-Order-level trade-review categories.
-
-Categories are attached at the IB *order* level (one row per iborderid),
-not per fill. The user thinks in orders — one click in TWS = one
-ibOrderID that may produce several partial fills — so the executions
-table in the UI collapses fills to one row per ibOrderID, and the
-categorisation follows the same shape.
-
-Category taxonomy (INTEGER 1..4):
-  1 — Followed the plan and made money.
-  2 — Followed the plan but got stopped out at the predefined stop.
-  3 — Low-quality decision (FOMO, revenge, off-plan) and lost money.
-  4 — Low-quality decision (off-plan) but made money in the end.
-
-Storage shape:
-    order_categories 1 ── 1 iborderid
-        iborderid   TEXT PRIMARY KEY   — IB order id (matches
-                                          executions.iborderid).
-        trade_fk    INTEGER NOT NULL   — FK to trades.tradeid; deleting a
-                                          trade cascades and removes its
-                                          category rows.
-        category    INTEGER CHECK 1..4 — the user's assessment.
-        updated_at  TIMESTAMPTZ        — for future audit / analytics.
-
-Rationale for a separate table (vs. a column on executions):
-  * A category belongs to one order (iborderid), not one fill.
-    Denormalising onto the fill rows would require every fill of the
-    same order to stay in sync via a trigger or app-level guard.
-  * Adding future per-order fields (a reason note, a checklist) is a
-    schema add on this table, not a churn on the fills table.
-  * Deleting/relabelling is a single row write.
-"""
-
 import asyncpg
 from schemas.api_schemas import OrderCategory
 import logging

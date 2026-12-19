@@ -1,19 +1,9 @@
-"""
-Per-timeframe bar tables: trade_bars_daily, trade_bars_30min, trade_bars_2min.
-
-Each row is one OHLCV bar belonging to a specific trade. Composite PK
-(tradeid, time) lets us upsert idempotently. ON DELETE CASCADE means deleting
-a trade removes its bar history too.
-
-Schema setup helpers are idempotent and called at app startup.
-"""
-
 import asyncpg
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Iterable, NamedTuple
+from typing import Iterable, NamedTuple, Sequence
 
-from data_sources._base import BarSize, HistoryWindow
+from data_sources._base import HistoryWindow   # missing before; TimeframeSpec needs it
 
 import logging
 logger = logging.getLogger(__name__)
@@ -21,40 +11,17 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class TimeframeSpec:
-    """
-    One timeframe of bar data to fetch per trade.
-
-    ``window`` is a ``HistoryWindow`` template: its ``bar_size`` and
-    ``lookback_days`` are the canonical description; its ``end`` is
-    ``None`` here and gets filled in per-trade by the fetcher via
-    ``dataclasses.replace(tf.window, end=...)``.
-
-    ``useRTH`` is deliberately NOT on this struct -- it's a property
-    of the bar cadence and lives inside the IB adapter's
-    ``_BAR_SIZE_TO_IB`` table. Same rule across every project.
-    """
     label:  str            # e.g. "daily" -- used in logs and as URL/key
     table:  str            # PG table name
     window: HistoryWindow  # bar_size + lookback_days; end filled per fetch
 
 
-# Locked-in lookbacks: Daily 1Y / 30min 30D / 2min 5D.
-# The IB adapter picks useRTH per bar_size (daily=True, intraday=False).
-TIMEFRAMES: list[TimeframeSpec] = [
-    TimeframeSpec("daily", "trade_bars_daily", HistoryWindow(BarSize.DAILY,  365, end=None)),
-    TimeframeSpec("30min", "trade_bars_30min", HistoryWindow(BarSize.MIN_30, 30,  end=None)),
-    TimeframeSpec("2min",  "trade_bars_2min",  HistoryWindow(BarSize.MIN_2,  5,   end=None)),
-]
-
-# Fast lookup by label.
-TIMEFRAME_BY_LABEL: dict[str, TimeframeSpec] = {t.label: t for t in TIMEFRAMES}
-
 
 # ─── Schema setup ─────────────────────────────────────────────────────────────
 
-async def create_trade_bars_tables(db_conn: asyncpg.Connection) -> None:
-    """Create all three bar tables. Idempotent."""
-    for tf in TIMEFRAMES:
+async def create_trade_bars_tables(db_conn: asyncpg.Connection,timeframes: Sequence[TimeframeSpec]) -> None:
+    """Create one bar table per timeframe. Idempotent."""
+    for tf in timeframes:
         await db_conn.execute(f"""
             CREATE TABLE IF NOT EXISTS {tf.table} (
                 tradeid    INTEGER NOT NULL
@@ -102,11 +69,7 @@ class BarRow(NamedTuple):
     volume: int
 
 
-async def insert_bars(
-    db_conn: asyncpg.Connection,
-    timeframe: TimeframeSpec,
-    rows: Iterable[BarRow],
-) -> int:
+async def insert_bars(db_conn: asyncpg.Connection,timeframe: TimeframeSpec,rows: Iterable[BarRow]) -> int:
     """Bulk insert bars. ON CONFLICT DO NOTHING so re-runs are safe."""
     rows_list = list(rows)
     if not rows_list:
@@ -121,3 +84,52 @@ async def insert_bars(
         rows_list,
     )
     return len(rows_list)
+
+
+
+
+
+async def fetch_bar_counts_for_trades(
+    db_conn: asyncpg.Connection,
+    tradeids: list[int],
+    timeframes: Sequence[TimeframeSpec],
+) -> dict[int, dict[str, int]]:
+    """For each tradeid, return a {timeframe_label: row_count} map."""
+    out: dict[int, dict[str, int]] = {
+        tid: {tf.label: 0 for tf in timeframes} for tid in tradeids
+    }
+    if not tradeids:
+        return out
+    for tf in timeframes:
+        rows = await db_conn.fetch(
+            f"""
+            SELECT tradeid, COUNT(*) AS n
+            FROM {tf.table}
+            WHERE tradeid = ANY($1::int[])
+            GROUP BY tradeid
+            """,
+            tradeids,
+        )
+        for r in rows:
+            out[int(r["tradeid"])][tf.label] = int(r["n"])
+    return out
+
+
+async def find_incomplete_tradeids(
+    db_conn: asyncpg.Connection,
+    timeframes: Sequence[TimeframeSpec],
+) -> list[int]:
+    """Return tradeids missing at least one timeframe of bar data."""
+    if not timeframes:
+        return []
+    not_exists_clauses = " OR ".join(
+        f"NOT EXISTS (SELECT 1 FROM {tf.table} WHERE tradeid = t.tradeid)"
+        for tf in timeframes
+    )
+    rows = await db_conn.fetch(f"""
+        SELECT t.tradeid
+        FROM trades t
+        WHERE {not_exists_clauses}
+        ORDER BY t.tradeid ASC
+    """)
+    return [int(r["tradeid"]) for r in rows]
